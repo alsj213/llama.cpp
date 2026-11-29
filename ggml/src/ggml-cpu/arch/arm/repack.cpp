@@ -227,42 +227,70 @@ void ggml_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 #endif
 }
 
+// AArch64 only: AArch32 vcvtnq_s32_f32 shim uses roundf instead of ties-to-even, and vmaxnm/vaddlvq_s8 are AArch64-only
 #if defined(__aarch64__) && defined(__ARM_NEON)
 // iscale for one row of a super block; the first value attaining the max picks the sign
 static float ggml_quantize_mat_q8_K_iscale(const float * GGML_RESTRICT xrow) {
-    float32x4_t amaxv0 = vdupq_n_f32(0.0f);
-    float32x4_t amaxv1 = vdupq_n_f32(0.0f);
-    float32x4_t amaxv2 = vdupq_n_f32(0.0f);
-    float32x4_t amaxv3 = vdupq_n_f32(0.0f);
+    float32x4_t maxv0 = vdupq_n_f32(0.0f);
+    float32x4_t maxv1 = vdupq_n_f32(0.0f);
+    float32x4_t maxv2 = vdupq_n_f32(0.0f);
+    float32x4_t maxv3 = vdupq_n_f32(0.0f);
+
+    float32x4_t minv0 = vdupq_n_f32(0.0f);
+    float32x4_t minv1 = vdupq_n_f32(0.0f);
+    float32x4_t minv2 = vdupq_n_f32(0.0f);
+    float32x4_t minv3 = vdupq_n_f32(0.0f);
 
     for (int j = 0; j < QK_K; j += 16) {
-        amaxv0 = vmaxq_f32(amaxv0, vabsq_f32(vld1q_f32(xrow + j +  0)));
-        amaxv1 = vmaxq_f32(amaxv1, vabsq_f32(vld1q_f32(xrow + j +  4)));
-        amaxv2 = vmaxq_f32(amaxv2, vabsq_f32(vld1q_f32(xrow + j +  8)));
-        amaxv3 = vmaxq_f32(amaxv3, vabsq_f32(vld1q_f32(xrow + j + 12)));
+        const float32x4_t v0 = vld1q_f32(xrow + j +  0);
+        const float32x4_t v1 = vld1q_f32(xrow + j +  4);
+        const float32x4_t v2 = vld1q_f32(xrow + j +  8);
+        const float32x4_t v3 = vld1q_f32(xrow + j + 12);
+
+        maxv0 = vmaxnmq_f32(maxv0, v0);
+        maxv1 = vmaxnmq_f32(maxv1, v1);
+        maxv2 = vmaxnmq_f32(maxv2, v2);
+        maxv3 = vmaxnmq_f32(maxv3, v3);
+
+        minv0 = vminnmq_f32(minv0, v0);
+        minv1 = vminnmq_f32(minv1, v1);
+        minv2 = vminnmq_f32(minv2, v2);
+        minv3 = vminnmq_f32(minv3, v3);
     }
 
-    const float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(amaxv0, amaxv1), vmaxq_f32(amaxv2, amaxv3)));
+    const float pos = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(maxv0, maxv1), vmaxnmq_f32(maxv2, maxv3)));
+    const float neg = vminnmvq_f32(vminnmq_f32(vminnmq_f32(minv0, minv1), vminnmq_f32(minv2, minv3)));
 
-    const float32x4_t amaxq = vdupq_n_f32(amax);
-    float max = 0.0f;
+    if (pos == 0.0f && neg == 0.0f) {
+        return 0.0f;
+    }
 
-    for (int j = 0; j < QK_K; j += 4) {
-        const float32x4_t v = vld1q_f32(xrow + j);
-        const uint32x4_t   m = vceqq_f32(vabsq_f32(v), amaxq);
+    float max;
+    if (pos > -neg) {
+        max = pos;
+    } else if (-neg > pos) {
+        max = neg;
+    } else {
+        const float32x4_t amaxq = vdupq_n_f32(pos);
+        max = pos;
 
-        if (vaddvq_s32(vreinterpretq_s32_u32(m)) != 0) {
-            if      (vgetq_lane_u32(m, 0)) { max = vgetq_lane_f32(v, 0); }
-            else if (vgetq_lane_u32(m, 1)) { max = vgetq_lane_f32(v, 1); }
-            else if (vgetq_lane_u32(m, 2)) { max = vgetq_lane_f32(v, 2); }
-            else                           { max = vgetq_lane_f32(v, 3); }
-            break;
+        for (int j = 0; j < QK_K; j += 4) {
+            const float32x4_t v = vld1q_f32(xrow + j);
+            const uint32x4_t  m = vceqq_f32(vabsq_f32(v), amaxq);
+
+            if (vmaxvq_u32(m) != 0) {
+                if      (vgetq_lane_u32(m, 0)) { max = vgetq_lane_f32(v, 0); }
+                else if (vgetq_lane_u32(m, 1)) { max = vgetq_lane_f32(v, 1); }
+                else if (vgetq_lane_u32(m, 2)) { max = vgetq_lane_f32(v, 2); }
+                else                           { max = vgetq_lane_f32(v, 3); }
+                break;
+            }
         }
     }
 
-    return amax ? -127.f/max : 0.0f;
+    return -127.0f / max;
 }
-#endif
+#endif // defined(__aarch64__) && defined(__ARM_NEON)
 
 void ggml_quantize_mat_q8_K_4x4(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(QK_K == 256);
@@ -281,48 +309,45 @@ void ggml_quantize_mat_q8_K_4x4(const float * GGML_RESTRICT x, void * GGML_RESTR
             const float is = ggml_quantize_mat_q8_K_iscale(xr + row_iter * k);
 
             iscale[row_iter] = is;
-            y[i].d[row_iter] = is ? 1/is : 0;
+            y[i].d[row_iter] = is ? 1.0f / is : 0.0f;
         }
-
-        int32x4_t bsumv[4] = { vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0) };
 
         // Quants of the four rows are interleaved in groups of four values;
         // each bsum is the sum of 16 consecutive quants of a row
-        for (int j = 0; j < QK_K / 4; j++) {
-            const int32x4_t q0 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + 4 * j),         iscale[0]));
-            const int32x4_t q1 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + k + 4 * j),     iscale[1]));
-            const int32x4_t q2 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + 2 * k + 4 * j), iscale[2]));
-            const int32x4_t q3 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + 3 * k + 4 * j), iscale[3]));
+        for (int g = 0; g < QK_K / 16; g++) {
+            const int sb  = g >> 2;
+            const int grp = g & 3;
 
-            vst1q_s8(y[i].qs + 16 * j, vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))),
-                                                   vqmovn_s16(vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3)))));
+            int16x8_t bsum16 = vdupq_n_s16(0);
 
-            bsumv[0] = vaddq_s32(bsumv[0], q0);
-            bsumv[1] = vaddq_s32(bsumv[1], q1);
-            bsumv[2] = vaddq_s32(bsumv[2], q2);
-            bsumv[3] = vaddq_s32(bsumv[3], q3);
+            for (int sub = 0; sub < 4; sub++) {
+                const int j = 4 * g + sub;
 
-            if ((j & 3) == 3) {
-                const int sb  = j >> 4;       // 64-value quarter of the super block
-                const int grp = (j >> 2) & 3; // 16-value group inside the quarter
+                const int32x4_t q0 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + 4 * j),         iscale[0]));
+                const int32x4_t q1 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + k + 4 * j),     iscale[1]));
+                const int32x4_t q2 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + 2 * k + 4 * j), iscale[2]));
+                const int32x4_t q3 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xr + 3 * k + 4 * j), iscale[3]));
 
-                y[i].bsums[16 * sb +  0 + grp] = (int16_t) vaddvq_s32(bsumv[0]);
-                y[i].bsums[16 * sb +  4 + grp] = (int16_t) vaddvq_s32(bsumv[1]);
-                y[i].bsums[16 * sb +  8 + grp] = (int16_t) vaddvq_s32(bsumv[2]);
-                y[i].bsums[16 * sb + 12 + grp] = (int16_t) vaddvq_s32(bsumv[3]);
+                const int8x16_t q = vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))),
+                                                vqmovn_s16(vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3))));
 
-                bsumv[0] = vdupq_n_s32(0);
-                bsumv[1] = vdupq_n_s32(0);
-                bsumv[2] = vdupq_n_s32(0);
-                bsumv[3] = vdupq_n_s32(0);
+                vst1q_s8(y[i].qs + 16 * j, q);
+                bsum16 = vpadalq_s8(bsum16, q);
             }
+
+            const int32x4_t bsum = vpaddlq_s16(bsum16);
+
+            y[i].bsums[16 * sb +  0 + grp] = (int16_t) vgetq_lane_s32(bsum, 0);
+            y[i].bsums[16 * sb +  4 + grp] = (int16_t) vgetq_lane_s32(bsum, 1);
+            y[i].bsums[16 * sb +  8 + grp] = (int16_t) vgetq_lane_s32(bsum, 2);
+            y[i].bsums[16 * sb + 12 + grp] = (int16_t) vgetq_lane_s32(bsum, 3);
         }
     }
 #else
     UNUSED(nb);
     UNUSED(y);
     ggml_quantize_mat_q8_K_4x4_generic(x, vy, k);
-#endif
+#endif // defined(__aarch64__) && defined(__ARM_NEON)
 }
 
 void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
@@ -342,28 +367,30 @@ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
             const float is = ggml_quantize_mat_q8_K_iscale(xr + row_iter * k);
 
             iscale[row_iter] = is;
-            y[i].d[row_iter] = is ? 1/is : 0;
-        }
-
-        for (int j = 0; j < QK_K / 4; j++) {
-            y[i].bsums[j] = 0;
+            y[i].d[row_iter] = is ? 1.0f / is : 0.0f;
         }
 
         // Quants of the four rows are interleaved in groups of eight values;
         // each bsum is the sum of 16 consecutive quants of a row
-        for (int g = 0; g < QK_K / 8; g++) {
-            const int sb  = g >> 3;       // 64-value quarter of the super block
-            const int grp = (g >> 1) & 3; // 16-value group inside the quarter
+        for (int g = 0; g < QK_K / 16; g++) {
+            const int sb  = g >> 2;
+            const int grp = g & 3;
 
             for (int row_iter = 0; row_iter < 4; row_iter++) {
-                const float * GGML_RESTRICT xrow = xr + row_iter * k + 8 * g;
+                const float * GGML_RESTRICT xrow = xr + row_iter * k + 16 * g;
 
-                const int32x4_t q0 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xrow + 0), iscale[row_iter]));
-                const int32x4_t q1 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xrow + 4), iscale[row_iter]));
+                const int32x4_t q0 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xrow +  0), iscale[row_iter]));
+                const int32x4_t q1 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xrow +  4), iscale[row_iter]));
+                const int32x4_t q2 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xrow +  8), iscale[row_iter]));
+                const int32x4_t q3 = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xrow + 12), iscale[row_iter]));
 
-                vst1_s8(y[i].qs + 32 * g + 8 * row_iter, vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1))));
+                const int8x8_t qlo = vqmovn_s16(vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1)));
+                const int8x8_t qhi = vqmovn_s16(vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3)));
 
-                y[i].bsums[16 * sb + 4 * row_iter + grp] += (int16_t) vaddvq_s32(vaddq_s32(q0, q1));
+                vst1_s8(y[i].qs + 64 * g +  0 + 8 * row_iter, qlo);
+                vst1_s8(y[i].qs + 64 * g + 32 + 8 * row_iter, qhi);
+
+                y[i].bsums[16 * sb + 4 * row_iter + grp] = vaddlvq_s8(vcombine_s8(qlo, qhi));
             }
         }
     }
@@ -371,7 +398,7 @@ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
     UNUSED(nb);
     UNUSED(y);
     ggml_quantize_mat_q8_K_4x8_generic(x, vy, k);
-#endif
+#endif // defined(__aarch64__) && defined(__ARM_NEON)
 }
 
 void ggml_gemv_q4_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
