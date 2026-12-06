@@ -227,7 +227,7 @@ void ggml_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 #endif
 }
 
-// AArch64 only: AArch32 vcvtnq_s32_f32 shim uses roundf instead of ties-to-even, and vmaxnm/vaddlvq_s8 are AArch64-only
+// AArch64 only: AArch32 vcvtnq_s32_f32 shim uses roundf instead of ties-to-even, and vaddlvq_s8 is AArch64-only
 #if defined(__aarch64__) && defined(__ARM_NEON)
 // iscale for one row of a super block; the first value attaining the max picks the sign
 static float ggml_quantize_mat_q8_K_iscale(const float * GGML_RESTRICT xrow) {
